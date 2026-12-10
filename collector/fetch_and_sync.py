@@ -1,4 +1,4 @@
-"""얼마케어(ulmacare.com) - 심평원 비급여 진료비 자동 수집 & Cloudflare D1 동기화 봇"""
+"""얼마케어(ulmacare.com) - 심평원 비급여 진료비(16.3월 이후 요약 API) 수집 & D1 동기화 봇"""
 import os
 import re
 import statistics
@@ -43,7 +43,12 @@ def sql_escape(val: Any) -> str:
     return "'" + str(val).replace("'", "''") + "'"
 
 
-def call_hira(operation: str, params: Dict[str, Any], retries: int = 3) -> Optional[ET.Element]:
+def parse_int(text: Optional[str]) -> int:
+    digits = re.sub(r"[^0-9]", "", text or "")
+    return int(digits) if digits else 0
+
+
+def call_hira(operation: str, params: Dict[str, Any], retries: int = 4) -> Optional[ET.Element]:
     headers = {"User-Agent": "Mozilla/5.0"}
     for attempt in range(retries):
         base = HOSTS[attempt % len(HOSTS)]
@@ -53,7 +58,7 @@ def call_hira(operation: str, params: Dict[str, Any], retries: int = 3) -> Optio
                 url,
                 params={"serviceKey": API_KEY, **params},
                 headers=headers,
-                timeout=25,
+                timeout=30,
             )
             res.raise_for_status()
             root = ET.fromstring(res.content)
@@ -68,10 +73,10 @@ def call_hira(operation: str, params: Dict[str, Any], retries: int = 3) -> Optio
     return None
 
 
-def discover_target_codes(limit: int = 3) -> List[str]:
-    print("🔎 심평원 비급여 항목 코드 조회 중...")
-    root = call_hira("getNonPaymentItemCodeList", {"pageNo": 1, "numOfRows": 100})
-    found: List[str] = []
+def discover_target_codes(limit: int = 3) -> List[Dict[str, str]]:
+    print("🔎 심평원 16.3월 이후 비급여 항목 코드 조회 중...")
+    root = call_hira("getNonPaymentItemCodeList2", {"pageNo": 1, "numOfRows": 300})
+    found: List[Dict[str, str]] = []
     seen = set()
     if root is not None:
         for el in root.findall(".//body/items/item"):
@@ -81,29 +86,27 @@ def discover_target_codes(limit: int = 3) -> List[str]:
                 continue
             for kw in POPULAR_KEYWORDS:
                 if kw in nm:
-                    found.append(cd)
+                    found.append({"cd": cd, "nm": nm})
                     seen.add(cd)
                     print(f"   ✓ 발견: {cd} ({nm})")
                     break
             if len(found) >= limit:
                 break
-    if not found:
-        found = ["HE1180000"]
-        print("ℹ️ 기본 검증 코드(HE1180000)로 수집을 진행합니다.")
     return found
 
 
-def fetch_item_hospitals(npay_cd: str, sido_cd: str = "110000", num_of_rows: int = 30) -> List[Dict[str, Any]]:
-    root = call_hira(
-        "getNonPaymentItemHospDtlList",
-        {"pageNo": 1, "numOfRows": num_of_rows, "npayCd": npay_cd, "sidoCd": sido_cd},
-    )
+def fetch_hosp_summary(item_cd: str = "", sido_cd: str = "110000", num_of_rows: int = 50) -> List[Dict[str, Any]]:
+    params: Dict[str, Any] = {"pageNo": 1, "numOfRows": num_of_rows, "sidoCd": sido_cd}
+    if item_cd:
+        params["itemCd"] = item_cd
+    root = call_hira("getNonPaymentItemHospList2", params)
     if root is None:
         return []
     rows = []
     for el in root.findall(".//body/items/item"):
-        amt_raw = re.sub(r"[^0-9]", "", el.findtext("curAmt", "0") or "0")
-        cur_amt = int(amt_raw) if amt_raw else 0
+        min_prc = parse_int(el.findtext("minPrc"))
+        max_prc = parse_int(el.findtext("maxPrc"))
+        cur_amt = min_prc or max_prc or parse_int(el.findtext("curAmt"))
         if cur_amt <= 0:
             continue
         rows.append({
@@ -111,13 +114,13 @@ def fetch_item_hospitals(npay_cd: str, sido_cd: str = "110000", num_of_rows: int
             "yadm_nm": (el.findtext("yadmNm") or "").strip(),
             "cl_cd": (el.findtext("clCd") or "").strip(),
             "cl_cd_nm": (el.findtext("clCdNm") or "").strip(),
-            "sido_cd": (el.findtext("sidoCd") or "").strip(),
-            "sido_nm": (el.findtext("sidoCdNm") or "").strip(),
+            "sido_cd": (el.findtext("sidoCd") or sido_cd).strip(),
+            "sido_nm": (el.findtext("sidoCdNm") or "서울").strip(),
             "sggu_cd": (el.findtext("sgguCd") or "").strip(),
             "sggu_nm": (el.findtext("sgguCdNm") or "").strip(),
-            "npay_cd": (el.findtext("npayCd") or npay_cd).strip(),
+            "npay_cd": (el.findtext("npayCd") or item_cd).strip(),
             "npay_kor_nm": (el.findtext("npayKorNm") or "").strip(),
-            "yadm_npay_nm": (el.findtext("yadmNpayCdNm") or "").strip(),
+            "yadm_npay_nm": f"최저 {min_prc:,}원 ~ 최고 {max_prc:,}원" if max_prc > min_prc > 0 else "",
             "cur_amt": cur_amt,
             "adt_fr_dd": (el.findtext("adtFrDd") or "").strip(),
             "adt_end_dd": (el.findtext("adtEndDd") or "").strip(),
@@ -215,11 +218,16 @@ def main() -> None:
     codes = discover_target_codes(limit=max_items)
     all_rows: List[Dict[str, Any]] = []
 
-    for idx, cd in enumerate(codes, start=1):
-        rows = fetch_item_hospitals(cd, sido_cd="110000", num_of_rows=30)
-        all_rows.extend(rows)
-        print(f"📥 [{idx}/{len(codes)}] 항목 {cd} 수집: {len(rows)}건 (누적 {len(all_rows)}건)")
-        time.sleep(0.5)
+    if codes:
+        for idx, item in enumerate(codes, start=1):
+            rows = fetch_hosp_summary(item_cd=item["cd"], sido_cd="110000", num_of_rows=50)
+            all_rows.extend(rows)
+            print(f"📥 [{idx}/{len(codes)}] {item['nm']} ({item['cd']}) 수집: {len(rows)}건 (누적 {len(all_rows)}건)")
+            time.sleep(0.5)
+    else:
+        print("ℹ️ 항목 코드 필터 없이 서울 지역 요약 목록을 직접 조회합니다.")
+        all_rows = fetch_hosp_summary(item_cd="", sido_cd="110000", num_of_rows=50)
+        print(f"📥 서울 요약 목록 수집: {len(all_rows)}건")
 
     if not all_rows:
         raise SystemExit("❌ 수집된 가격 데이터가 0건입니다.")
