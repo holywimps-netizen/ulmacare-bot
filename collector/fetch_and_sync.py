@@ -43,7 +43,7 @@ def sql_escape(val: Any) -> str:
     return "'" + str(val).replace("'", "''") + "'"
 
 
-def call_hira(operation: str, params: Dict[str, Any], retries: int = 5) -> Optional[ET.Element]:
+def call_hira(operation: str, params: Dict[str, Any], retries: int = 3) -> Optional[ET.Element]:
     headers = {"User-Agent": "Mozilla/5.0"}
     for attempt in range(retries):
         base = HOSTS[attempt % len(HOSTS)]
@@ -53,7 +53,7 @@ def call_hira(operation: str, params: Dict[str, Any], retries: int = 5) -> Optio
                 url,
                 params={"serviceKey": API_KEY, **params},
                 headers=headers,
-                timeout=60,
+                timeout=25,
             )
             res.raise_for_status()
             root = ET.fromstring(res.content)
@@ -64,13 +64,13 @@ def call_hira(operation: str, params: Dict[str, Any], retries: int = 5) -> Optio
             print(f"⚠️ {operation} 재시도 ({attempt + 1}/{retries}) [{code}]: {msg[:100]}")
         except Exception as exc:
             print(f"⚠️ {operation} 네트워크 재시도 ({attempt + 1}/{retries}): {exc}")
-        time.sleep(3 * (attempt + 1))
+        time.sleep(2 * (attempt + 1))
     return None
 
 
-def discover_target_codes(limit: int = 6) -> List[str]:
+def discover_target_codes(limit: int = 3) -> List[str]:
     print("🔎 심평원 비급여 항목 코드 조회 중...")
-    root = call_hira("getNonPaymentItemCodeList2", {"pageNo": 1, "numOfRows": 1000})
+    root = call_hira("getNonPaymentItemCodeList", {"pageNo": 1, "numOfRows": 100})
     found: List[str] = []
     seen = set()
     if root is not None:
@@ -93,10 +93,10 @@ def discover_target_codes(limit: int = 6) -> List[str]:
     return found
 
 
-def fetch_item_hospitals(item_cd: str, num_of_rows: int = 50) -> List[Dict[str, Any]]:
+def fetch_item_hospitals(npay_cd: str, sido_cd: str = "110000", num_of_rows: int = 30) -> List[Dict[str, Any]]:
     root = call_hira(
         "getNonPaymentItemHospDtlList",
-        {"pageNo": 1, "numOfRows": num_of_rows, "itemCd": item_cd},
+        {"pageNo": 1, "numOfRows": num_of_rows, "npayCd": npay_cd, "sidoCd": sido_cd},
     )
     if root is None:
         return []
@@ -115,7 +115,7 @@ def fetch_item_hospitals(item_cd: str, num_of_rows: int = 50) -> List[Dict[str, 
             "sido_nm": (el.findtext("sidoCdNm") or "").strip(),
             "sggu_cd": (el.findtext("sgguCd") or "").strip(),
             "sggu_nm": (el.findtext("sgguCdNm") or "").strip(),
-            "npay_cd": (el.findtext("npayCd") or item_cd).strip(),
+            "npay_cd": (el.findtext("npayCd") or npay_cd).strip(),
             "npay_kor_nm": (el.findtext("npayKorNm") or "").strip(),
             "yadm_npay_nm": (el.findtext("yadmNpayCdNm") or "").strip(),
             "cur_amt": cur_amt,
@@ -216,10 +216,10 @@ def main() -> None:
     all_rows: List[Dict[str, Any]] = []
 
     for idx, cd in enumerate(codes, start=1):
-        rows = fetch_item_hospitals(cd, num_of_rows=50)
+        rows = fetch_item_hospitals(cd, sido_cd="110000", num_of_rows=30)
         all_rows.extend(rows)
         print(f"📥 [{idx}/{len(codes)}] 항목 {cd} 수집: {len(rows)}건 (누적 {len(all_rows)}건)")
-        time.sleep(1.0)
+        time.sleep(0.5)
 
     if not all_rows:
         raise SystemExit("❌ 수집된 가격 데이터가 0건입니다.")
