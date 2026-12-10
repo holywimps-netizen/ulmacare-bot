@@ -1,4 +1,4 @@
-"""얼마케어(ulmacare.com) - 심평원 비급여 진료비(16.3월 이후 요약 API) 수집 & D1 동기화 봇"""
+"""얼마케어(ulmacare.com) - 심평원 6대 인기 비급여 항목 균형 수집 & D1 동기화 봇"""
 import os
 import re
 import statistics
@@ -23,14 +23,70 @@ CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_D1_DATABASE_ID = os.getenv("CF_D1_DATABASE_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
 
-POPULAR_KEYWORDS = {
-    "도수치료": {"slug": "dosu", "display": "도수치료", "unit": "회", "default_qty": 10},
-    "MRI": {"slug": "mri", "display": "MRI", "unit": "회", "default_qty": 1},
-    "임플란트": {"slug": "implant", "display": "임플란트", "unit": "개", "default_qty": 2},
-    "대상포진": {"slug": "shingles", "display": "대상포진", "unit": "회", "default_qty": 2},
-    "인플루엔자": {"slug": "flu", "display": "독감(4가)", "unit": "명", "default_qty": 3},
-    "초음파": {"slug": "ultrasound", "display": "초음파", "unit": "회", "default_qty": 1},
-}
+# 6대 인기 카테고리 정의 (카테고리별 대표 코드 균형 수집)
+CATEGORIES = [
+    {
+        "slug": "dosu",
+        "keywords": ["도수치료"],
+        "display": "도수치료",
+        "unit": "회",
+        "default_qty": 10,
+        "summary": "물리치료사가 손으로 뭉친 근육과 틀어진 척추·관절을 직접 교정해 통증을 줄이는 재활 치료예요.",
+        "tip": "10회 패키지 기준 병원마다 최대 수십만 원 차이가 나며, 실손보험 세대별 횟수·한도 확인이 필수예요.",
+    },
+    {
+        "slug": "mri",
+        "keywords": ["MRI", "자기공명영상"],
+        "display": "MRI 검사",
+        "unit": "회",
+        "default_qty": 1,
+        "summary": "방사선 노출 없이 자기장으로 뇌·척추·관절 내부를 정밀하게 촬영하는 영상 검사예요.",
+        "tip": "조영제 포함 여부와 3.0T 장비 여부에 따라 비용 차이가 크니 예약 전 확인하세요.",
+    },
+    {
+        "slug": "implant",
+        "keywords": ["임플란트"],
+        "display": "치과 임플란트",
+        "unit": "개",
+        "default_qty": 2,
+        "summary": "빠진 치아 자리에 인공 치근을 심고 보철물을 씌우는 비급여 치과 시술이에요.",
+        "tip": "뼈이식(골이식)과 상악동 거상술 비용이 별도인지 총견적에 포함되는지 확인하세요.",
+    },
+    {
+        "slug": "shingles",
+        "keywords": ["대상포진"],
+        "display": "대상포진 예방접종",
+        "unit": "회",
+        "default_qty": 2,
+        "summary": "극심한 신경통을 유발하는 대상포진을 예방하는 백신 접종이에요.",
+        "tip": "싱그릭스는 총 2회 접종 기준이므로 2회 총액으로 동네 최저가를 비교해 보세요.",
+    },
+    {
+        "slug": "flu",
+        "keywords": ["인플루엔자", "독감"],
+        "display": "독감(4가) 예방접종",
+        "unit": "명",
+        "default_qty": 3,
+        "summary": "유행성 A형·B형 독감 바이러스를 예방하는 계절 독감 백신 주사예요.",
+        "tip": "3~4인 가족이 함께 맞으면 1인당 1만 원 차이도 총 4만 원 이상 절약돼요.",
+    },
+    {
+        "slug": "ultrasound",
+        "keywords": ["초음파"],
+        "display": "초음파 검사",
+        "unit": "회",
+        "default_qty": 1,
+        "summary": "인체에 무해한 초음파로 갑상선·복부·혈관 이상을 실시간으로 확인하는 검사예요.",
+        "tip": "의학적 이상 소견이 있으면 건강보험 급여 전환이 가능한지 진료 시 꼭 확인하세요.",
+    },
+]
+
+# 기본 수집 시/도: 서울(110000), 경기(310000), 부산(210000)
+TARGET_SIDOS = [
+    ("110000", "서울"),
+    ("310000", "경기"),
+    ("210000", "부산"),
+]
 
 
 def make_region_slug(sido_cd: str, sggu_cd: str) -> str:
@@ -66,40 +122,49 @@ def call_hira(operation: str, params: Dict[str, Any], retries: int = 4) -> Optio
             if code == "00":
                 return root
             msg = root.findtext(".//header/resultMsg") or root.findtext(".//returnAuthMsg") or "Unknown"
-            print(f"⚠️ {operation} 재시도 ({attempt + 1}/{retries}) [{code}]: {msg[:100]}")
+            print(f"⚠️ {operation} 재시도 ({attempt + 1}/{retries}) [{code}]: {msg[:80]}")
         except Exception as exc:
             print(f"⚠️ {operation} 네트워크 재시도 ({attempt + 1}/{retries}): {exc}")
         time.sleep(2 * (attempt + 1))
     return None
 
 
-def discover_target_codes(limit: int = 3) -> List[Dict[str, str]]:
-    print("🔎 심평원 16.3월 이후 비급여 항목 코드 조회 중...")
-    root = call_hira("getNonPaymentItemCodeList2", {"pageNo": 1, "numOfRows": 300})
-    found: List[Dict[str, str]] = []
-    seen = set()
-    if root is not None:
-        for el in root.findall(".//body/items/item"):
-            cd = (el.findtext("npayCd") or "").strip()
-            nm = (el.findtext("npayKorNm") or "").strip()
-            if not cd or cd in seen:
+def discover_balanced_codes(per_category: int = 2) -> List[Dict[str, Any]]:
+    print("🔎 심평원 753개 비급여 항목 전체 코드 조회 중...")
+    root = call_hira("getNonPaymentItemCodeList2", {"pageNo": 1, "numOfRows": 1000})
+    if root is None:
+        return []
+
+    all_items = []
+    for el in root.findall(".//body/items/item"):
+        cd = (el.findtext("npayCd") or "").strip()
+        nm = (el.findtext("npayKorNm") or "").strip()
+        if cd and nm:
+            all_items.append((cd, nm))
+    print(f"   ✓ 전체 코드 {len(all_items)}개 로드 완료")
+
+    selected: List[Dict[str, Any]] = []
+    seen_cds = set()
+    for cat in CATEGORIES:
+        picked = 0
+        for cd, nm in all_items:
+            if cd in seen_cds:
                 continue
-            for kw in POPULAR_KEYWORDS:
-                if kw in nm:
-                    found.append({"cd": cd, "nm": nm})
-                    seen.add(cd)
-                    print(f"   ✓ 발견: {cd} ({nm})")
+            if any(kw in nm for kw in cat["keywords"]):
+                selected.append({"cd": cd, "nm": nm, "cat": cat})
+                seen_cds.add(cd)
+                picked += 1
+                print(f"   [{cat['display']}] {cd} -> {nm}")
+                if picked >= per_category:
                     break
-            if len(found) >= limit:
-                break
-    return found
+    return selected
 
 
-def fetch_hosp_summary(item_cd: str = "", sido_cd: str = "110000", num_of_rows: int = 50) -> List[Dict[str, Any]]:
-    params: Dict[str, Any] = {"pageNo": 1, "numOfRows": num_of_rows, "sidoCd": sido_cd}
-    if item_cd:
-        params["itemCd"] = item_cd
-    root = call_hira("getNonPaymentItemHospList2", params)
+def fetch_hosp_summary(item_cd: str, sido_cd: str, sido_fallback: str, num_of_rows: int = 80) -> List[Dict[str, Any]]:
+    root = call_hira(
+        "getNonPaymentItemHospList2",
+        {"pageNo": 1, "numOfRows": num_of_rows, "itemCd": item_cd, "sidoCd": sido_cd},
+    )
     if root is None:
         return []
     rows = []
@@ -115,7 +180,7 @@ def fetch_hosp_summary(item_cd: str = "", sido_cd: str = "110000", num_of_rows: 
             "cl_cd": (el.findtext("clCd") or "").strip(),
             "cl_cd_nm": (el.findtext("clCdNm") or "").strip(),
             "sido_cd": (el.findtext("sidoCd") or sido_cd).strip(),
-            "sido_nm": (el.findtext("sidoCdNm") or "서울").strip(),
+            "sido_nm": (el.findtext("sidoCdNm") or sido_fallback).strip(),
             "sggu_cd": (el.findtext("sgguCd") or "").strip(),
             "sggu_nm": (el.findtext("sgguCdNm") or "").strip(),
             "npay_cd": (el.findtext("npayCd") or item_cd).strip(),
@@ -128,7 +193,7 @@ def fetch_hosp_summary(item_cd: str = "", sido_cd: str = "110000", num_of_rows: 
     return rows
 
 
-def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
+def build_sql_statements(records: List[Dict[str, Any]], code_meta: Dict[str, Dict[str, Any]]) -> List[str]:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     items_map: Dict[str, Dict[str, Any]] = {}
     hosp_map: Dict[str, Dict[str, Any]] = {}
@@ -141,12 +206,19 @@ def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
             continue
         rslug = make_region_slug(r["sido_cd"], r["sggu_cd"])
         if r["npay_cd"] not in items_map:
-            meta = {"slug": r["npay_cd"].lower(), "display": r["npay_kor_nm"], "unit": "회", "default_qty": 1, "pop": 0}
-            for kw, info in POPULAR_KEYWORDS.items():
-                if kw in r["npay_kor_nm"]:
-                    meta = {**info, "pop": 1}
-                    break
-            items_map[r["npay_cd"]] = {**meta, "kor": r["npay_kor_nm"]}
+            cat = code_meta.get(r["npay_cd"], {})
+            short_nm = r["npay_kor_nm"].split("/")[-1].strip() if "/" in r["npay_kor_nm"] else r["npay_kor_nm"]
+            disp = f"{cat.get('display', short_nm)} ({short_nm})" if cat.get("display") and short_nm != cat.get("display") else (cat.get("display") or short_nm)
+            items_map[r["npay_cd"]] = {
+                "slug": cat.get("slug", r["npay_cd"].lower()),
+                "kor": r["npay_kor_nm"],
+                "display": disp[:60],
+                "summary": cat.get("summary", ""),
+                "tip": cat.get("tip", ""),
+                "unit": cat.get("unit", "회"),
+                "default_qty": cat.get("default_qty", 1),
+                "pop": 1 if cat else 0,
+            }
         if r["ykiho"] not in hosp_map:
             hosp_map[r["ykiho"]] = {**r, "region_slug": rslug}
         key = (rslug, r["npay_cd"])
@@ -155,9 +227,9 @@ def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
 
     for npay_cd, it in items_map.items():
         stmts.append(
-            "INSERT OR REPLACE INTO items (npay_cd, item_slug, npay_kor_nm, display_nm, unit, default_qty, is_popular, domain_type, updated_at) "
+            "INSERT OR REPLACE INTO items (npay_cd, item_slug, npay_kor_nm, display_nm, ai_summary, ai_tip, unit, default_qty, is_popular, domain_type, updated_at) "
             f"VALUES ({sql_escape(npay_cd)}, {sql_escape(it['slug'])}, {sql_escape(it['kor'])}, {sql_escape(it['display'])}, "
-            f"{sql_escape(it['unit'])}, {it['default_qty']}, {it['pop']}, 'human', {sql_escape(now_iso)});"
+            f"{sql_escape(it['summary'])}, {sql_escape(it['tip'])}, {sql_escape(it['unit'])}, {it['default_qty']}, {it['pop']}, 'human', {sql_escape(now_iso)});"
         )
 
     for ykiho, h in hosp_map.items():
@@ -214,25 +286,24 @@ def main() -> None:
     if not API_KEY:
         raise SystemExit("❌ HIRA_API_KEY가 필요합니다.")
 
-    max_items = int(os.getenv("MAX_PAGES", "3"))
-    codes = discover_target_codes(limit=max_items)
+    selected = discover_balanced_codes(per_category=2)
+    if not selected:
+        raise SystemExit("❌ 항목 코드를 가져오지 못했습니다.")
+
+    code_meta = {s["cd"]: s["cat"] for s in selected}
     all_rows: List[Dict[str, Any]] = []
 
-    if codes:
-        for idx, item in enumerate(codes, start=1):
-            rows = fetch_hosp_summary(item_cd=item["cd"], sido_cd="110000", num_of_rows=50)
+    for item in selected:
+        for sido_cd, sido_nm in TARGET_SIDOS:
+            rows = fetch_hosp_summary(item["cd"], sido_cd, sido_nm, num_of_rows=60)
             all_rows.extend(rows)
-            print(f"📥 [{idx}/{len(codes)}] {item['nm']} ({item['cd']}) 수집: {len(rows)}건 (누적 {len(all_rows)}건)")
-            time.sleep(0.5)
-    else:
-        print("ℹ️ 항목 코드 필터 없이 서울 지역 요약 목록을 직접 조회합니다.")
-        all_rows = fetch_hosp_summary(item_cd="", sido_cd="110000", num_of_rows=50)
-        print(f"📥 서울 요약 목록 수집: {len(all_rows)}건")
+            print(f"📥 [{item['cat']['display']} / {sido_nm}] {item['cd']} -> {len(rows)}건 (누적 {len(all_rows)}건)")
+            time.sleep(0.3)
 
     if not all_rows:
         raise SystemExit("❌ 수집된 가격 데이터가 0건입니다.")
 
-    stmts = build_sql_statements(all_rows)
+    stmts = build_sql_statements(all_rows, code_meta)
     Path("dist").mkdir(exist_ok=True)
     Path("dist/sync_d1.sql").write_text("\n".join(stmts), encoding="utf-8")
     push_to_cloudflare_d1(stmts)
