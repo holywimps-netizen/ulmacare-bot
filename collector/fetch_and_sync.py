@@ -7,20 +7,22 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
 
-BASE_URL = "https://apis.data.go.kr/B551182/nonPaymentDamtInfoService/getNonPaymentItemHospDtlList"
+HOSTS = [
+    "http://apis.data.go.kr/B551182/nonPaymentDamtInfoService",
+    "https://apis.data.go.kr/B551182/nonPaymentDamtInfoService",
+]
 API_KEY = os.getenv("HIRA_API_KEY", "").strip()
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_D1_DATABASE_ID = os.getenv("CF_D1_DATABASE_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
 
-# 초기 핵심 수집 대상 (비급여 코드/키워드 매핑 - 운영 시 원하는 항목 추가 가능)
 POPULAR_KEYWORDS = {
     "도수치료": {"slug": "dosu", "display": "도수치료", "unit": "회", "default_qty": 10},
     "MRI": {"slug": "mri", "display": "MRI", "unit": "회", "default_qty": 1},
@@ -38,58 +40,89 @@ def make_region_slug(sido_cd: str, sggu_cd: str) -> str:
 def sql_escape(val: Any) -> str:
     if val is None:
         return "NULL"
-    s = str(val).replace("'", "''")
-    return f"'{s}'"
+    return "'" + str(val).replace("'", "''") + "'"
 
 
-def fetch_page(page_no: int, num_of_rows: int = 100, item_cd: str = "") -> Dict[str, Any]:
-    params: Dict[str, Any] = {
-        "serviceKey": API_KEY,
-        "pageNo": page_no,
-        "numOfRows": num_of_rows,
-    }
-    if item_cd:
-        params["itemCd"] = item_cd
-
-    for attempt in range(3):
+def call_hira(operation: str, params: Dict[str, Any], retries: int = 5) -> Optional[ET.Element]:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for attempt in range(retries):
+        base = HOSTS[attempt % len(HOSTS)]
+        url = f"{base}/{operation}"
         try:
-            res = requests.get(BASE_URL, params=params, timeout=20)
+            res = requests.get(
+                url,
+                params={"serviceKey": API_KEY, **params},
+                headers=headers,
+                timeout=60,
+            )
             res.raise_for_status()
             root = ET.fromstring(res.content)
             code = root.findtext(".//header/resultCode")
-            if code != "00":
-                msg = root.findtext(".//header/resultMsg") or root.findtext(".//returnAuthMsg")
-                raise RuntimeError(f"HIRA API 오류 [{code}]: {msg}")
-            total = int(root.findtext(".//body/totalCount") or 0)
-            rows = []
-            for el in root.findall(".//body/items/item"):
-                amt_raw = re.sub(r"[^0-9]", "", el.findtext("curAmt", "0") or "0")
-                cur_amt = int(amt_raw) if amt_raw else 0
-                if cur_amt <= 0:
-                    continue
-                rows.append({
-                    "ykiho": (el.findtext("ykiho") or "").strip(),
-                    "yadm_nm": (el.findtext("yadmNm") or "").strip(),
-                    "cl_cd": (el.findtext("clCd") or "").strip(),
-                    "cl_cd_nm": (el.findtext("clCdNm") or "").strip(),
-                    "sido_cd": (el.findtext("sidoCd") or "").strip(),
-                    "sido_nm": (el.findtext("sidoCdNm") or "").strip(),
-                    "sggu_cd": (el.findtext("sgguCd") or "").strip(),
-                    "sggu_nm": (el.findtext("sgguCdNm") or "").strip(),
-                    "npay_cd": (el.findtext("npayCd") or "").strip(),
-                    "npay_kor_nm": (el.findtext("npayKorNm") or "").strip(),
-                    "yadm_npay_nm": (el.findtext("yadmNpayCdNm") or "").strip(),
-                    "cur_amt": cur_amt,
-                    "adt_fr_dd": (el.findtext("adtFrDd") or "").strip(),
-                    "adt_end_dd": (el.findtext("adtEndDd") or "").strip(),
-                })
-            return {"total": total, "rows": rows}
+            if code == "00":
+                return root
+            msg = root.findtext(".//header/resultMsg") or root.findtext(".//returnAuthMsg") or "Unknown"
+            print(f"⚠️ {operation} 재시도 ({attempt + 1}/{retries}) [{code}]: {msg[:100]}")
         except Exception as exc:
-            if attempt == 2:
-                raise
-            print(f"⚠️ {page_no}페이지 재시도 ({attempt + 1}/3): {exc}")
-            time.sleep(2 ** attempt)
-    return {"total": 0, "rows": []}
+            print(f"⚠️ {operation} 네트워크 재시도 ({attempt + 1}/{retries}): {exc}")
+        time.sleep(3 * (attempt + 1))
+    return None
+
+
+def discover_target_codes(limit: int = 6) -> List[str]:
+    print("🔎 심평원 비급여 항목 코드 조회 중...")
+    root = call_hira("getNonPaymentItemCodeList2", {"pageNo": 1, "numOfRows": 1000})
+    found: List[str] = []
+    seen = set()
+    if root is not None:
+        for el in root.findall(".//body/items/item"):
+            cd = (el.findtext("npayCd") or "").strip()
+            nm = (el.findtext("npayKorNm") or "").strip()
+            if not cd or cd in seen:
+                continue
+            for kw in POPULAR_KEYWORDS:
+                if kw in nm:
+                    found.append(cd)
+                    seen.add(cd)
+                    print(f"   ✓ 발견: {cd} ({nm})")
+                    break
+            if len(found) >= limit:
+                break
+    if not found:
+        found = ["HE1180000"]
+        print("ℹ️ 기본 검증 코드(HE1180000)로 수집을 진행합니다.")
+    return found
+
+
+def fetch_item_hospitals(item_cd: str, num_of_rows: int = 50) -> List[Dict[str, Any]]:
+    root = call_hira(
+        "getNonPaymentItemHospDtlList",
+        {"pageNo": 1, "numOfRows": num_of_rows, "itemCd": item_cd},
+    )
+    if root is None:
+        return []
+    rows = []
+    for el in root.findall(".//body/items/item"):
+        amt_raw = re.sub(r"[^0-9]", "", el.findtext("curAmt", "0") or "0")
+        cur_amt = int(amt_raw) if amt_raw else 0
+        if cur_amt <= 0:
+            continue
+        rows.append({
+            "ykiho": (el.findtext("ykiho") or "").strip(),
+            "yadm_nm": (el.findtext("yadmNm") or "").strip(),
+            "cl_cd": (el.findtext("clCd") or "").strip(),
+            "cl_cd_nm": (el.findtext("clCdNm") or "").strip(),
+            "sido_cd": (el.findtext("sidoCd") or "").strip(),
+            "sido_nm": (el.findtext("sidoCdNm") or "").strip(),
+            "sggu_cd": (el.findtext("sgguCd") or "").strip(),
+            "sggu_nm": (el.findtext("sgguCdNm") or "").strip(),
+            "npay_cd": (el.findtext("npayCd") or item_cd).strip(),
+            "npay_kor_nm": (el.findtext("npayKorNm") or "").strip(),
+            "yadm_npay_nm": (el.findtext("yadmNpayCdNm") or "").strip(),
+            "cur_amt": cur_amt,
+            "adt_fr_dd": (el.findtext("adtFrDd") or "").strip(),
+            "adt_end_dd": (el.findtext("adtEndDd") or "").strip(),
+        })
+    return rows
 
 
 def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
@@ -98,14 +131,12 @@ def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
     hosp_map: Dict[str, Dict[str, Any]] = {}
     stats_bucket: Dict[tuple, List[int]] = defaultdict(list)
     stats_meta: Dict[tuple, tuple] = {}
-
     stmts: List[str] = []
 
     for r in records:
         if not r["ykiho"] or not r["npay_cd"]:
             continue
         rslug = make_region_slug(r["sido_cd"], r["sggu_cd"])
-
         if r["npay_cd"] not in items_map:
             meta = {"slug": r["npay_cd"].lower(), "display": r["npay_kor_nm"], "unit": "회", "default_qty": 1, "pop": 0}
             for kw, info in POPULAR_KEYWORDS.items():
@@ -113,10 +144,8 @@ def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
                     meta = {**info, "pop": 1}
                     break
             items_map[r["npay_cd"]] = {**meta, "kor": r["npay_kor_nm"]}
-
         if r["ykiho"] not in hosp_map:
             hosp_map[r["ykiho"]] = {**r, "region_slug": rslug}
-
         key = (rslug, r["npay_cd"])
         stats_bucket[key].append(r["cur_amt"])
         stats_meta[key] = (r["sido_nm"], r["sggu_nm"])
@@ -147,22 +176,19 @@ def build_sql_statements(records: List[Dict[str, Any]]) -> List[str]:
 
     for (rslug, npay_cd), amounts in stats_bucket.items():
         sido_nm, sggu_nm = stats_meta[(rslug, npay_cd)]
-        min_amt = min(amounts)
-        max_amt = max(amounts)
-        avg_amt = int(round(sum(amounts) / len(amounts)))
-        med_amt = int(round(statistics.median(amounts)))
         stmts.append(
             "INSERT OR REPLACE INTO region_item_stats (region_slug, npay_cd, sido_nm, sggu_nm, hosp_count, min_amt, median_amt, avg_amt, max_amt, updated_at) "
             f"VALUES ({sql_escape(rslug)}, {sql_escape(npay_cd)}, {sql_escape(sido_nm)}, {sql_escape(sggu_nm)}, "
-            f"{len(amounts)}, {min_amt}, {med_amt}, {avg_amt}, {max_amt}, {sql_escape(now_iso)});"
+            f"{len(amounts)}, {min(amounts)}, {int(round(statistics.median(amounts)))}, "
+            f"{int(round(sum(amounts) / len(amounts)))}, {max(amounts)}, {sql_escape(now_iso)});"
         )
 
     return stmts
 
 
-def push_to_cloudflare_d1(statements: List[str], chunk_size: int = 80) -> None:
+def push_to_cloudflare_d1(statements: List[str], chunk_size: int = 50) -> None:
     if not (CF_ACCOUNT_ID and CF_D1_DATABASE_ID and CF_API_TOKEN):
-        print("ℹ️ Cloudflare D1 환경변수가 비어 있어 로컬 SQL 파일(dist/sync_d1.sql)만 저장했습니다.")
+        print("ℹ️ Cloudflare D1 비밀키가 비어 있어 로컬 SQL만 저장합니다.")
         return
 
     endpoint = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DATABASE_ID}/query"
@@ -178,32 +204,29 @@ def push_to_cloudflare_d1(statements: List[str], chunk_size: int = 80) -> None:
         body = res.json()
         if not body.get("success"):
             raise RuntimeError(f"D1 업로드 실패: {body}")
-    print(f"✅ Cloudflare D1 동기화 완료 ({len(statements):,}개 SQL 문 반영)")
+    print(f"✅ Cloudflare D1 동기화 완료! ({len(statements):,}개 SQL 반영)")
 
 
 def main() -> None:
     if not API_KEY:
-        raise SystemExit("❌ HIRA_API_KEY 환경변수가 필요합니다.")
+        raise SystemExit("❌ HIRA_API_KEY가 필요합니다.")
 
-    max_pages = int(os.getenv("MAX_PAGES", "5"))  # 테스트 기본 5페이지(500건), 운영 시 조정
+    max_items = int(os.getenv("MAX_PAGES", "3"))
+    codes = discover_target_codes(limit=max_items)
     all_rows: List[Dict[str, Any]] = []
 
-    for page in range(1, max_pages + 1):
-        data = fetch_page(page_no=page, num_of_rows=100)
-        rows = data["rows"]
-        if not rows:
-            break
+    for idx, cd in enumerate(codes, start=1):
+        rows = fetch_item_hospitals(cd, num_of_rows=50)
         all_rows.extend(rows)
-        print(f"📥 {page}/{max_pages} 페이지 수집 완료 (누적 {len(all_rows):,}건)")
-        time.sleep(0.2)
+        print(f"📥 [{idx}/{len(codes)}] 항목 {cd} 수집: {len(rows)}건 (누적 {len(all_rows)}건)")
+        time.sleep(1.0)
+
+    if not all_rows:
+        raise SystemExit("❌ 수집된 가격 데이터가 0건입니다.")
 
     stmts = build_sql_statements(all_rows)
-    out_dir = Path("dist")
-    out_dir.mkdir(exist_ok=True)
-    out_sql = out_dir / "sync_d1.sql"
-    out_sql.write_text("\n".join(stmts), encoding="utf-8")
-    print(f"💾 SQL 생성 완료: {out_sql} ({len(stmts):,}줄)")
-
+    Path("dist").mkdir(exist_ok=True)
+    Path("dist/sync_d1.sql").write_text("\n".join(stmts), encoding="utf-8")
     push_to_cloudflare_d1(stmts)
 
 
